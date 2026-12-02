@@ -28,12 +28,34 @@ void init_parallel()
     Eigen::setNbThreads(1);
 }
 
+// std::shuffle and std::uniform_int_distribution are implementation-defined, so the same seed
+// gave different folds under libstdc++ (Linux) and libc++ (macOS). mt19937_64's output is fixed
+// by the standard, so these two helpers make every seeded draw identical across platforms.
+
+// Uniform integer on [0, bound), bound > 0, by rejection of the incomplete top block.
+inline std::uint64_t portable_bounded(std::mt19937_64& rng, std::uint64_t bound) {
+    const std::uint64_t threshold = (0 - bound) % bound;  // 2^64 mod bound
+    std::uint64_t draw;
+    do {
+        draw = rng();
+    } while (draw < threshold);
+    return draw % bound;
+}
+
+// Fisher-Yates shuffle of first[0..n).
+template <typename T>
+inline void portable_shuffle(T* first, std::ptrdiff_t n, std::mt19937_64& rng) {
+    for (std::ptrdiff_t k = n - 1; k > 0; --k) {
+        std::swap(first[k], first[portable_bounded(rng, static_cast<std::uint64_t>(k) + 1)]);
+    }
+}
+
 inline void make_twofold_split_indices(int n, uint64_t seed, Eigen::VectorXi& idxA, Eigen::VectorXi& idxB) {
     Eigen::VectorXi perm(n);
     for (int i = 0; i < n; ++i) perm(i) = i;
 
     std::mt19937_64 rng(seed);
-    std::shuffle(perm.data(), perm.data() + n, rng);
+    portable_shuffle(perm.data(), n, rng);
 
     const int nA = n / 2;
     idxA = perm.head(nA);
@@ -352,6 +374,14 @@ class MutualInformation {
         // TODO: Check if copula funcs are not null (and that we are set up)
 
         return tree.compute_mutual_information();
+    }
+
+    // Trace tr(M M^T) of the marginal-estimation projection over this tree's leaves, evaluated
+    // on the data the tree was built from. With marginals estimated from the same data the
+    // plug-in bias is (L - 1 - trace) / (2N), so trace / (2N) is added back to the corrected MI.
+    template <class InputIt>
+    double in_sample_marginal_trace(InputIt first, InputIt last, int n) const {
+        return tree.empirical_holdout(first, last, n, 1e-12, true).trace;
     }
 
     void set_exposure(const Eigen::VectorXd& exposure) {
@@ -1332,4 +1362,252 @@ mutual_information_zinb_crossfit(
     df.triangularView<Eigen::Lower>().setZero();
 
     return {mi, chi2, df};
+}
+
+template <int P>
+void mutual_information_crossfit_grouped_fisher(
+    const Eigen::MatrixXi& samples, const double* cdf, Eigen::Index cdf_rows,
+    int min_pop, std::uint64_t seed, double min_expected, int inference_min_pop,
+    Eigen::MatrixXd& mi, Eigen::MatrixXd& statistic, Eigen::MatrixXd& df,
+    double* grouped) {
+    init_parallel();
+
+    const Eigen::Index n = samples.rows();
+    const Eigen::Index features = samples.cols();
+    const Eigen::Index cdf_stride = cdf_rows * (P + 1);
+    const Eigen::Index matrix_width = 2 * P;
+
+    Eigen::VectorXi fold_a, fold_b;
+    make_twofold_split_indices(n, seed, fold_a, fold_b);
+    const double weight_a = static_cast<double>(fold_a.size()) / n;
+    const double weight_b = static_cast<double>(fold_b.size()) / n;
+
+    #pragma omp parallel for schedule(dynamic,1)
+    for (Eigen::Index i = 0; i < features; ++i) {
+        const double* cdf_x = cdf + i * cdf_stride;
+        for (Eigen::Index j = i + 1; j < features; ++j) {
+            const double* cdf_y = cdf + j * cdf_stride;
+            const Eigen::VectorXi x = samples.col(i);
+            const Eigen::VectorXi y = samples.col(j);
+            Copula<int> copula;
+            copula.cdf_x = [cdf_x](int k) { return k < 0 ? 0.0 : cdf_x[(P + 1) * static_cast<std::ptrdiff_t>(k)]; };
+            copula.cdf_y = [cdf_y](int k) { return k < 0 ? 0.0 : cdf_y[(P + 1) * static_cast<std::ptrdiff_t>(k)]; };
+
+            PointView points(samples.col(i), samples.col(j));
+            MutualInformation<int> full(points, min_pop);
+            full.setCDF(copula.cdf_x, copula.cdf_y);
+            mi(i, j) = full.mutual_information().first;
+
+            IndexedPointRange<Eigen::VectorXi> a{&x, &y, &fold_a};
+            IndexedPointRange<Eigen::VectorXi> b{&x, &y, &fold_b};
+            const KDTree<int> tree_a(a.begin(), a.end(), &copula, inference_min_pop);
+            const KDTree<int> tree_b(b.begin(), b.end(), &copula, inference_min_pop);
+            const auto eval_a = tree_b.fisher_holdout<P>(a.begin(), a.end(), a.size(), min_expected, cdf_x, cdf_y);
+            const auto eval_b = tree_a.fisher_holdout<P>(b.begin(), b.end(), b.size(), min_expected, cdf_x, cdf_y);
+
+            statistic(i, j) = eval_a.statistic + eval_b.statistic;
+            df(i, j) = eval_a.dof + eval_b.dof;
+            const Eigen::Index pair = i * (2 * features - i - 1) / 2 + j - i - 1;
+            using RowMajorMatrix = Eigen::Matrix<double, 2 * P, 2 * P, Eigen::RowMajor>;
+            Eigen::Map<RowMajorMatrix> output(grouped + pair * matrix_width * matrix_width);
+            output = weight_a * eval_a.information + weight_b * eval_b.information;
+        }
+    }
+}
+
+namespace empirical_moment_detail {
+
+// Atoms are the intervals between all CDF breakpoints on one axis, across both folds.
+inline std::vector<double> breakpoints(const std::vector<EmpiricalCategory>& a,
+                                       const std::vector<EmpiricalCategory>& b, bool x_axis) {
+    std::vector<double> points{0.0, 1.0};
+    for (const auto* fold : {&a, &b}) {
+        for (const auto& category : *fold) {
+            for (const auto& p : category.pieces) {
+                points.push_back(x_axis ? p.x_lower : p.y_lower);
+                points.push_back(x_axis ? p.x_upper : p.y_upper);
+            }
+        }
+    }
+    std::sort(points.begin(), points.end());
+    points.erase(std::unique(points.begin(), points.end()), points.end());
+    return points;
+}
+
+// Row block of M for one axis: sqrt(w / q_A) (g_A(j) - E g_A) sqrt(m_j), where g_A is the
+// conditional probability r_A (x axis) or s_A (y axis) up to a constant.
+inline void fill_axis(Eigen::Ref<Eigen::MatrixXd> rows, const std::vector<EmpiricalCategory>& fold,
+                      double weight, const std::vector<double>& points, bool x_axis) {
+    const Eigen::Index atoms = static_cast<Eigen::Index>(points.size()) - 1;
+    const auto index = [&points](double value) {
+        return static_cast<Eigen::Index>(std::lower_bound(points.begin(), points.end(), value) - points.begin());
+    };
+    std::vector<double> level(atoms + 1);
+    for (std::size_t c = 0; c < fold.size(); ++c) {
+        std::fill(level.begin(), level.end(), 0.0);
+        for (const auto& p : fold[c].pieces) {
+            const double height = p.sign * (x_axis ? p.y_upper - p.y_lower : p.x_upper - p.x_lower);
+            level[index(x_axis ? p.x_lower : p.y_lower)] += height;
+            level[index(x_axis ? p.x_upper : p.y_upper)] -= height;
+        }
+        double running = 0.0;
+        double mean = 0.0;
+        for (Eigen::Index j = 0; j < atoms; ++j) {
+            running += level[j];
+            level[j] = running;
+            mean += running * (points[j + 1] - points[j]);
+        }
+        const double scale = std::sqrt(weight / fold[c].probability);
+        for (Eigen::Index j = 0; j < atoms; ++j) {
+            rows(static_cast<Eigen::Index>(c), j) =
+                scale * (level[j] - mean) * std::sqrt(points[j + 1] - points[j]);
+        }
+    }
+}
+
+}  // namespace empirical_moment_detail
+
+// Under the fitted product null the stacked cross-fit Pearson residuals have covariance
+// I - V V^T - M M^T, where M stacks sqrt(w_f) R_f for both folds. Returns tr(M M^T) and
+// ||M^T M||_F^2, the two quantities needed for a two-moment (Satterthwaite) reference.
+inline std::pair<double, double> empirical_crossfit_moments(
+    const std::vector<EmpiricalCategory>& a, double weight_a,
+    const std::vector<EmpiricalCategory>& b, double weight_b) {
+    using namespace empirical_moment_detail;
+    const auto x_points = breakpoints(a, b, true);
+    const auto y_points = breakpoints(a, b, false);
+    const Eigen::Index x_atoms = static_cast<Eigen::Index>(x_points.size()) - 1;
+    const Eigen::Index y_atoms = static_cast<Eigen::Index>(y_points.size()) - 1;
+    const Eigen::Index rows_a = static_cast<Eigen::Index>(a.size());
+    const Eigen::Index rows = rows_a + static_cast<Eigen::Index>(b.size());
+    Eigen::MatrixXd m(rows, x_atoms + y_atoms);
+    fill_axis(m.block(0, 0, rows_a, x_atoms), a, weight_a, x_points, true);
+    fill_axis(m.block(0, x_atoms, rows_a, y_atoms), a, weight_a, y_points, false);
+    fill_axis(m.block(rows_a, 0, rows - rows_a, x_atoms), b, weight_b, x_points, true);
+    fill_axis(m.block(rows_a, x_atoms, rows - rows_a, y_atoms), b, weight_b, y_points, false);
+    const double trace = m.squaredNorm();
+    Eigen::MatrixXd gram = m.rows() <= m.cols() ? Eigen::MatrixXd(m * m.transpose())
+                                                : Eigen::MatrixXd(m.transpose() * m);
+    return {trace, gram.squaredNorm()};
+}
+
+inline EmpiricalHoldout empirical_crossfit_pair(
+    const Eigen::VectorXi& x, const Eigen::VectorXi& y, Copula<int>& copula,
+    const Eigen::VectorXi& fold_a, const Eigen::VectorXi& fold_b,
+    int inference_min_pop, double min_expected, bool compute_trace) {
+    const IndexedPointRange<Eigen::VectorXi> a{&x, &y, &fold_a};
+    const IndexedPointRange<Eigen::VectorXi> b{&x, &y, &fold_b};
+    const KDTree<int> tree_a(a.begin(), a.end(), &copula, inference_min_pop);
+    const KDTree<int> tree_b(b.begin(), b.end(), &copula, inference_min_pop);
+    const auto eval_a = tree_b.empirical_holdout(a.begin(), a.end(), a.size(), min_expected, compute_trace);
+    const auto eval_b = tree_a.empirical_holdout(b.begin(), b.end(), b.size(), min_expected, compute_trace);
+    const double n = x.size();
+    EmpiricalHoldout result;
+    result.statistic = eval_a.statistic + eval_b.statistic;
+    result.dof = eval_a.dof + eval_b.dof;
+    result.trace = (a.size() / n) * eval_a.trace + (b.size() / n) * eval_b.trace;
+    // Invalid folds return a NaN statistic and no categories; callers mask on the statistic.
+    if (compute_trace) {
+        result.trace_squared = empirical_crossfit_moments(eval_a.categories, a.size() / n,
+                                                          eval_b.categories, b.size() / n).second;
+    }
+    return result;
+}
+
+inline std::tuple<Eigen::MatrixXd, Eigen::MatrixXd, Eigen::MatrixXd, Eigen::MatrixXd, Eigen::MatrixXd>
+mutual_information_empirical_crossfit_trace(
+    const Eigen::MatrixXi& samples, int min_pop, std::uint64_t seed,
+    double min_expected, double pseudocount, int inference_min_pop, double inference_pseudocount) {
+    init_parallel();
+    const Eigen::Index features = samples.cols();
+    Eigen::VectorXi fold_a, fold_b;
+    make_twofold_split_indices(samples.rows(), seed, fold_a, fold_b);
+    Eigen::MatrixXd mi = Eigen::MatrixXd::Zero(features, features);
+    Eigen::MatrixXd statistic = Eigen::MatrixXd::Zero(features, features);
+    Eigen::MatrixXd dof = Eigen::MatrixXd::Zero(features, features);
+    Eigen::MatrixXd trace = Eigen::MatrixXd::Zero(features, features);
+    Eigen::MatrixXd trace_squared = Eigen::MatrixXd::Zero(features, features);
+
+    std::vector<EmpiricalCdf1D> marginals;
+    marginals.reserve(features);
+    const bool shared_marginals = inference_pseudocount == pseudocount;
+    std::vector<EmpiricalCdf1D> inference_marginals;
+    if (!shared_marginals) inference_marginals.reserve(features);
+    for (Eigen::Index i = 0; i < features; ++i) {
+        marginals.push_back(build_empirical_cdf_lookup(samples.col(i), pseudocount));
+        if (!shared_marginals) {
+            inference_marginals.push_back(build_empirical_cdf_lookup(samples.col(i), inference_pseudocount));
+        }
+    }
+    const auto& test_marginals = shared_marginals ? marginals : inference_marginals;
+    #pragma omp parallel for schedule(dynamic,1)
+    for (Eigen::Index i = 0; i < features; ++i) {
+        const Eigen::VectorXi x = samples.col(i);
+        for (Eigen::Index j = i + 1; j < features; ++j) {
+            const Eigen::VectorXi y = samples.col(j);
+            const auto& cdf_x = marginals[i];
+            const auto& cdf_y = marginals[j];
+            const PointView points(x, y);
+            MutualInformation<int> full(points, min_pop);
+            full.setCDF([&cdf_x](int k) { return cdf_x(k); }, [&cdf_y](int k) { return cdf_y(k); });
+            mi(i, j) = full.mutual_information().first;
+            if (mi_bias_correction_enabled()) {
+                // The empirical marginals use up tr(M M^T) of the L - 1 degrees of freedom.
+                const double n = static_cast<double>(samples.rows());
+                mi(i, j) += full.in_sample_marginal_trace(points.begin(), points.end(),
+                                                          static_cast<int>(samples.rows())) / (2.0 * n);
+            }
+            const auto& test_cdf_x = test_marginals[i];
+            const auto& test_cdf_y = test_marginals[j];
+            Copula<int> copula;
+            copula.cdf_x = [&test_cdf_x](int k) { return test_cdf_x(k); };
+            copula.cdf_y = [&test_cdf_y](int k) { return test_cdf_y(k); };
+            const auto result = empirical_crossfit_pair(x, y, copula, fold_a, fold_b,
+                                                          inference_min_pop, min_expected, true);
+            statistic(i, j) = result.statistic;
+            dof(i, j) = result.dof;
+            trace(i, j) = result.trace;
+            trace_squared(i, j) = result.trace_squared;
+        }
+    }
+    return {std::move(mi), std::move(statistic), std::move(dof), std::move(trace), std::move(trace_squared)};
+}
+
+inline Eigen::VectorXd empirical_crossfit_null(
+    const Eigen::MatrixXi& samples, int n_permutations, std::uint64_t seed,
+    std::uint64_t permutation_seed, double min_expected, double pseudocount,
+    int inference_min_pop, const std::vector<std::vector<int>>& strata) {
+    init_parallel();
+    const Eigen::VectorXi x = samples.col(0);
+    const Eigen::VectorXi y = samples.col(1);
+    const auto cdf_x = build_empirical_cdf_lookup(x, pseudocount);
+    const auto cdf_y = build_empirical_cdf_lookup(y, pseudocount);
+    Eigen::VectorXi fold_a, fold_b;
+    make_twofold_split_indices(samples.rows(), seed, fold_a, fold_b);
+
+    std::mt19937_64 seeder(permutation_seed);
+    std::vector<std::uint64_t> seeds(n_permutations);
+    std::generate(seeds.begin(), seeds.end(), [&seeder]() { return seeder(); });
+    Eigen::VectorXd result(n_permutations);
+    #pragma omp parallel for schedule(dynamic,1)
+    for (int b = 0; b < n_permutations; ++b) {
+        std::mt19937_64 rng(seeds[b]);
+        Eigen::VectorXi shuffled = y;
+        if (strata.empty()) {
+            portable_shuffle(shuffled.data(), shuffled.size(), rng);
+        } else {
+            for (const auto& stratum : strata) {
+                for (int k = static_cast<int>(stratum.size()) - 1; k > 0; --k) {
+                    const auto target = portable_bounded(rng, static_cast<std::uint64_t>(k) + 1);
+                    std::swap(shuffled(stratum[k]), shuffled(stratum[target]));
+                }
+            }
+        }
+        Copula<int> copula;
+        copula.cdf_x = [&cdf_x](int k) { return cdf_x(k); };
+        copula.cdf_y = [&cdf_y](int k) { return cdf_y(k); };
+        result(b) = empirical_crossfit_pair(x, shuffled, copula, fold_a, fold_b,
+                                             inference_min_pop, min_expected, false).statistic;
+    }
+    return result;
 }

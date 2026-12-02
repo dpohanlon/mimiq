@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <Eigen/Core>
 #include <boost/sort/sort.hpp>
 #include <boost/sort/spreadsort/spreadsort.hpp>
 #include <cmath>
@@ -21,6 +22,49 @@
 // #define DEBUG
 
 enum class MiMode { Copula, Raw };
+
+// Finite-sample bias correction of the plug-in copula MI over the k-d tree leaves.
+// To second order, E[MI_plugin] = MI_binned + nu / (2N), where nu = L - 1 for L occupied
+// leaves when the marginals are fixed. When it is enabled, compute_mutual_information returns
+// MI_plugin - (L - 1) / (2N); callers that estimate the marginals from the same data add back
+// their marginal-estimation trace. Set once from Python before computing, not concurrently.
+inline bool& mi_bias_correction_enabled() {
+    static bool enabled = true;
+    return enabled;
+}
+
+template <int D>
+struct FisherHoldout {
+    double statistic = 0.0;
+    int dof = 0;
+    Eigen::Matrix<double, D, D> information = Eigen::Matrix<double, D, D>::Zero();
+};
+
+// A rectangle in copula (marginal-CDF) coordinates with a sign. The outside category is the
+// root rectangle with sign -1; its constant term disappears after centring.
+struct SignedRectangle {
+    double x_lower;
+    double x_upper;
+    double y_lower;
+    double y_upper;
+    double sign;
+};
+
+// A final Pearson category after pooling: its fitted null probability and its pieces.
+struct EmpiricalCategory {
+    double probability = 0.0;
+    std::vector<SignedRectangle> pieces;
+};
+
+struct EmpiricalHoldout {
+    double statistic = 0.0;
+    int dof = 0;
+    double trace = 0.0;
+    // Squared Frobenius norm of the weighted marginal-projection covariance (cross-fit only).
+    double trace_squared = 0.0;
+    // Filled only when the trace is requested.
+    std::vector<EmpiricalCategory> categories;
+};
 
 template <typename T>
 struct KDNode {
@@ -134,10 +178,21 @@ class KDTree {
 
     std::pair<double, double> compute_mutual_information() const {
         double mi = 0.0, area = 0.0, chi2 = 0.0;
+        int occupied = 0;
         const double root_area_u = compute_root_area_u();
-        traverse_and_compute(root.get(), root_area_u, mi, area, chi2);
+        traverse_and_compute(root.get(), root_area_u, mi, area, chi2, occupied);
+        if (mode_ == MiMode::Copula && mi_bias_correction_enabled() && total_count > 0) {
+            mi -= plugin_bias(occupied);
+        }
         return {mi, chi2};
     }
+
+    // Leading-order plug-in bias (L - 1) / (2N) for L occupied leaves and fixed marginals.
+    double plugin_bias(int occupied_leaves) const {
+        return std::max(0, occupied_leaves - 1) / (2.0 * static_cast<double>(total_count));
+    }
+
+    int sample_count() const { return total_count; }
 
     int calculate_depth(const KDNode<T>* node) const {
         if (!node) return 0;
@@ -158,6 +213,15 @@ class KDTree {
 
     template<class InputIt>
     std::pair<double, int> chi2_holdout(InputIt first, InputIt last, int n_test, double min_expected = 5.0) const;
+
+    template <int P, class InputIt>
+    FisherHoldout<2 * P> fisher_holdout(
+        InputIt first, InputIt last, int n_test, double min_expected,
+        const double* cdf_x, const double* cdf_y) const;
+
+    template <class InputIt>
+    EmpiricalHoldout empirical_holdout(InputIt first, InputIt last, int n_test,
+                                       double min_expected, bool compute_trace = true) const;
 
    private:
     std::unique_ptr<KDNode<T>> root;
@@ -717,12 +781,14 @@ class KDTree {
                               const double root_area_u,
                               double& mi,
                               double& area,
-                              double& chi2) const {
+                              double& chi2,
+                              int& occupied) const {
         if (!node) return;
 
         if (node->is_leaf) {
             const int bin_count = node->total_counts();
             if (bin_count == 0) return;
+            ++occupied;
 
             const double p = static_cast<double>(bin_count) / static_cast<double>(total_count);
 
@@ -744,8 +810,8 @@ class KDTree {
             return;
         }
 
-        traverse_and_compute(node->left.get(),  root_area_u, mi, area, chi2);
-        traverse_and_compute(node->right.get(), root_area_u, mi, area, chi2);
+        traverse_and_compute(node->left.get(),  root_area_u, mi, area, chi2, occupied);
+        traverse_and_compute(node->right.get(), root_area_u, mi, area, chi2, occupied);
     }
 
     bool point_in_root_bounds(const Point<T>& p) const {
@@ -1132,4 +1198,262 @@ std::pair<double, int> KDTree<T>::chi2_holdout(
 
     const int df = (bins_kept > 0) ? (bins_kept - 1) : 0;
     return {chi2, df};
+}
+
+template <typename T>
+template <int P, class InputIt>
+FisherHoldout<2 * P> KDTree<T>::fisher_holdout(
+    InputIt first, InputIt last, int n_test, double min_expected,
+    const double* cdf_x, const double* cdf_y) const {
+    static_assert(std::is_same_v<T, int>);
+    using Gradient = Eigen::Matrix<double, 2 * P, 1>;
+    using CdfRow = Eigen::Matrix<double, P + 1, 1>;
+
+    struct Category {
+        int observed = 0;
+        double probability = 0.0;
+        Gradient gradient = Gradient::Zero();
+
+        void add(const Category& other) {
+            observed += other.observed;
+            probability += other.probability;
+            gradient += other.gradient;
+        }
+    };
+
+    const auto interval = [](const double* table, int lower, int upper) {
+        CdfRow result = Eigen::Map<const CdfRow>(table + (P + 1) * static_cast<std::ptrdiff_t>(upper));
+        if (lower > 0) {
+            result -= Eigen::Map<const CdfRow>(table + (P + 1) * static_cast<std::ptrdiff_t>(lower - 1));
+        }
+        return result;
+    };
+
+    if (!leaf_cache_ready) build_leaf_cache();
+    std::vector<Category> leaves(leaf_nodes.size());
+    Category outside;
+    outside.observed = n_test;
+    for (auto it = first; it != last; ++it) {
+        const auto point = *it;
+        if (point_in_root_bounds(point)) {
+            ++leaves[locate_leaf_id(point)].observed;
+            --outside.observed;
+        }
+    }
+
+    Category inside;
+    for (std::size_t i = 0; i < leaves.size(); ++i) {
+        const auto& bounds = leaf_nodes[i]->bounds;
+        const CdfRow x = interval(cdf_x, bounds.min_x, bounds.max_x);
+        const CdfRow y = interval(cdf_y, bounds.min_y, bounds.max_y);
+        auto& leaf = leaves[i];
+        leaf.probability = x(0) * y(0);
+        leaf.gradient.template head<P>() = y(0) * x.template tail<P>();
+        leaf.gradient.template tail<P>() = x(0) * y.template tail<P>();
+        inside.add(leaf);
+    }
+
+    const auto& bounds = root->bounds;
+    const CdfRow x = interval(cdf_x, bounds.min_x, bounds.max_x);
+    const CdfRow y = interval(cdf_y, bounds.min_y, bounds.max_y);
+    outside.probability = std::max(0.0, 1.0 - x(0) * y(0));
+    outside.gradient = -inside.gradient;
+    leaves.push_back(outside);
+
+    Category pool;
+    std::vector<Category> retained;
+    retained.reserve(leaves.size());
+    for (const auto& category : leaves) {
+        if (n_test * category.probability >= min_expected) {
+            retained.push_back(category);
+        } else {
+            pool.add(category);
+        }
+    }
+
+    if (pool.probability > 0.0 || pool.observed > 0) {
+        if (!retained.empty() && n_test * pool.probability < min_expected) {
+            const auto smallest = std::min_element(retained.begin(), retained.end(),
+                [](const Category& left, const Category& right) {
+                    return left.probability < right.probability;
+                });
+            smallest->add(pool);
+        } else {
+            retained.push_back(pool);
+        }
+    }
+
+    FisherHoldout<2 * P> result;
+    Category total;
+    for (const auto& category : retained) total.add(category);
+    if (total.observed != n_test || std::abs(total.probability - 1.0) > 1e-10) {
+        result.statistic = std::numeric_limits<double>::quiet_NaN();
+        result.information.setConstant(result.statistic);
+        return result;
+    }
+    if (retained.size() <= 1) return result;
+    result.dof = static_cast<int>(retained.size()) - 1;
+    for (const auto& category : retained) {
+        const double expected = n_test * category.probability;
+        const double difference = category.observed - expected;
+        result.statistic += difference * difference / expected;
+        result.information.noalias() += category.gradient * category.gradient.transpose() / category.probability;
+    }
+    return result;
+}
+
+namespace empirical_fisher_detail {
+
+struct Rectangle {
+    double x_lower;
+    double x_upper;
+    double y_lower;
+    double y_upper;
+
+    double x_mass() const { return x_upper - x_lower; }
+    double y_mass() const { return y_upper - y_lower; }
+    double mass() const { return x_mass() * y_mass(); }
+    double squared_marginal_projection() const {
+        const double a = x_mass();
+        const double b = y_mass();
+        return mass() * (a + b - 2.0 * mass());
+    }
+};
+
+using Endpoint = std::pair<double, double>;
+
+inline void add_rectangle(const Rectangle& rectangle, double sign,
+                          std::vector<Endpoint>& x_events, std::vector<Endpoint>& y_events) {
+    const double x_change = sign * rectangle.y_mass();
+    const double y_change = sign * rectangle.x_mass();
+    x_events.emplace_back(rectangle.x_lower, x_change);
+    x_events.emplace_back(rectangle.x_upper, -x_change);
+    y_events.emplace_back(rectangle.y_lower, y_change);
+    y_events.emplace_back(rectangle.y_upper, -y_change);
+}
+
+inline double marginal_projection_variance(std::vector<Endpoint>& events, double mean) {
+    std::sort(events.begin(), events.end());
+    double position = 0.0;
+    double level = -mean;
+    double variance = 0.0;
+    for (const auto& [endpoint, change] : events) {
+        variance += (endpoint - position) * level * level;
+        level += change;
+        position = endpoint;
+    }
+    return variance + (1.0 - position) * level * level;
+}
+
+}  // namespace empirical_fisher_detail
+
+template <typename T>
+template <class InputIt>
+EmpiricalHoldout KDTree<T>::empirical_holdout(InputIt first, InputIt last, int n_test,
+                                             double min_expected, bool compute_trace) const {
+    static_assert(std::is_same_v<T, int>);
+    using namespace empirical_fisher_detail;
+    struct Category {
+        Rectangle rectangle{};
+        int observed = 0;
+        double probability = 0.0;
+        bool outside = false;
+    };
+
+    if (!leaf_cache_ready) build_leaf_cache();
+    std::vector<Category> leaves(leaf_nodes.size());
+    Category outside;
+    outside.outside = true;
+    outside.observed = n_test;
+    for (auto it = first; it != last; ++it) {
+        const auto point = *it;
+        if (point_in_root_bounds(point)) {
+            ++leaves[locate_leaf_id(point)].observed;
+            --outside.observed;
+        }
+    }
+
+    const auto rectangle = [this](const Bounds<int>& b) {
+        return Rectangle{copula->cdf_x(b.min_x - 1), copula->cdf_x(b.max_x),
+                         copula->cdf_y(b.min_y - 1), copula->cdf_y(b.max_y)};
+    };
+    for (std::size_t i = 0; i < leaf_nodes.size(); ++i) {
+        leaves[i].rectangle = rectangle(leaf_nodes[i]->bounds);
+        leaves[i].probability = leaves[i].rectangle.mass();
+    }
+    outside.rectangle = rectangle(root->bounds);
+    outside.probability = 1.0 - outside.rectangle.mass();
+    leaves.push_back(outside);
+
+    int pooled_count = 0;
+    double pooled_mass = 0.0;
+    bool pooled_outside = false;
+    std::vector<Endpoint> x_events;
+    std::vector<Endpoint> y_events;
+    std::vector<SignedRectangle> pooled_pieces;
+    const auto piece = [](const Category& category) {
+        const auto& r = category.rectangle;
+        return SignedRectangle{r.x_lower, r.x_upper, r.y_lower, r.y_upper, category.outside ? -1.0 : 1.0};
+    };
+    const auto add_to_pool = [&](const Category& category) {
+        pooled_count += category.observed;
+        pooled_mass += category.probability;
+        if (compute_trace) {
+            pooled_outside |= category.outside;
+            add_rectangle(category.rectangle, category.outside ? -1.0 : 1.0, x_events, y_events);
+            pooled_pieces.push_back(piece(category));
+        }
+    };
+
+    const Category* smallest = nullptr;
+    int retained = 0;
+    double total_mass = 0.0;
+    int total_count = 0;
+    for (const auto& category : leaves) {
+        total_mass += category.probability;
+        total_count += category.observed;
+        if (n_test * category.probability >= min_expected) {
+            ++retained;
+            if (smallest == nullptr || category.probability < smallest->probability) smallest = &category;
+        } else {
+            add_to_pool(category);
+        }
+    }
+    if (total_count != n_test || std::abs(total_mass - 1.0) > 1e-10) {
+        const double missing = std::numeric_limits<double>::quiet_NaN();
+        return {missing, 0, missing};
+    }
+
+    const bool has_pool = pooled_mass > 0.0 || pooled_count > 0;
+    const Category* merge = has_pool && n_test * pooled_mass < min_expected ? smallest : nullptr;
+    const int categories = retained + (has_pool && merge == nullptr);
+    if (categories <= 1) return {};
+    if (merge != nullptr) add_to_pool(*merge);
+
+    EmpiricalHoldout result;
+    result.dof = categories - 1;
+    const auto add_chi2 = [&](int observed, double probability) {
+        const double expected = n_test * probability;
+        const double difference = observed - expected;
+        result.statistic += difference * difference / expected;
+    };
+    for (const auto& category : leaves) {
+        if (&category == merge || n_test * category.probability < min_expected) continue;
+        add_chi2(category.observed, category.probability);
+        if (compute_trace) {
+            result.trace += category.rectangle.squared_marginal_projection() / category.probability;
+            result.categories.push_back({category.probability, {piece(category)}});
+        }
+    }
+    if (has_pool) {
+        add_chi2(pooled_count, pooled_mass);
+        if (compute_trace) {
+            // The constant in the outside indicator disappears from its centered projection.
+            const double mean = pooled_mass - static_cast<double>(pooled_outside);
+            result.trace += (marginal_projection_variance(x_events, mean) +
+                             marginal_projection_variance(y_events, mean)) / pooled_mass;
+            result.categories.push_back({pooled_mass, std::move(pooled_pieces)});
+        }
+    }
+    return result;
 }

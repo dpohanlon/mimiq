@@ -11,6 +11,8 @@
 #include <csignal>
 #include <string>
 #include <stdexcept>
+#include <optional>
+#include <map>
 
 #include "mutual_information.hpp"
 
@@ -177,10 +179,155 @@ Eigen::VectorXd as_vector_xd(const DoubleVectorArray& a, const char* name) {
     return out;
 }
 
+void check_empirical_calibration_input(const Eigen::MatrixXi& samples, int min_pop,
+                                       int inference_min_pop, double min_expected,
+                                       double pseudocount) {
+    if (samples.rows() < 2 || samples.cols() < 2) {
+        throw py::value_error("data must contain at least two rows and two columns");
+    }
+    check_non_negative(samples, "data");
+    check_min_pop(min_pop);
+    check_min_pop(inference_min_pop);
+    check_min_expected(min_expected);
+    if (pseudocount < 0.0 || !std::isfinite(pseudocount)) {
+        throw py::value_error("empirical_pseudocount must be finite and nonnegative");
+    }
+}
+
 }  // namespace
 
 PYBIND11_MODULE(mimiq, m) {
     m.doc() = "Python bindings for fast mutual information computation.";
+
+    m.def(
+        "set_bias_correction",
+        [](bool enabled) { mi_bias_correction_enabled() = enabled; },
+        py::arg("enabled"),
+        "Enable (default) or disable the finite-sample bias correction of the copula MI. When enabled, "
+        "MI estimates subtract nu / (2N), with nu = L - 1 for L occupied k-d tree leaves, minus the "
+        "in-sample marginal trace when the marginals are empirical. Not thread-safe; set before computing."
+    );
+    m.def(
+        "get_bias_correction",
+        []() { return mi_bias_correction_enabled(); },
+        "Return whether the finite-sample MI bias correction is enabled."
+    );
+
+    m.def(
+        "mi_empirical_crossfit_trace",
+        [](const IntMatrixArray& data, int min_pop, std::uint64_t seed, double min_expected,
+           double empirical_pseudocount, std::optional<int> inference_min_pop,
+           std::optional<double> inference_pseudocount) {
+            const auto samples = as_matrix_xi(data, "data");
+            const int test_min_pop = inference_min_pop.value_or(min_pop);
+            const double test_pseudocount = inference_pseudocount.value_or(empirical_pseudocount);
+            check_empirical_calibration_input(samples, min_pop, test_min_pop,
+                                              min_expected, empirical_pseudocount);
+            if (test_pseudocount < 0.0 || !std::isfinite(test_pseudocount)) {
+                throw py::value_error("inference_pseudocount must be finite and nonnegative");
+            }
+            py::gil_scoped_release release;
+            return mutual_information_empirical_crossfit_trace(samples, min_pop, seed, min_expected,
+                                                               empirical_pseudocount, test_min_pop, test_pseudocount);
+        },
+        py::arg("data"), py::arg("min_pop") = 25, py::arg("seed") = 0,
+        py::arg("min_expected") = 5.0, py::arg("empirical_pseudocount") = 0.5,
+        py::arg("inference_min_pop") = py::none(), py::arg("inference_pseudocount") = py::none(),
+        "Return upper-triangular MI, pooled cross-fit Pearson statistic, baseline df, empirical trace tr(MM^T) "
+        "and its second moment ||M^T M||_F^2 for a two-moment chi-squared reference."
+    );
+
+    m.def(
+        "mi_empirical_crossfit_null",
+        [](const IntMatrixArray& data, int n_permutations, int min_pop, std::uint64_t seed,
+           std::uint64_t permutation_seed, double min_expected, double empirical_pseudocount,
+           std::optional<int> inference_min_pop, std::optional<std::vector<int>> strata) {
+            const auto samples = as_matrix_xi(data, "data");
+            const int test_min_pop = inference_min_pop.value_or(min_pop);
+            check_empirical_calibration_input(samples, min_pop, test_min_pop,
+                                              min_expected, empirical_pseudocount);
+            if (samples.cols() != 2) throw py::value_error("data must contain exactly two columns");
+            if (n_permutations <= 0) throw py::value_error("n_permutations must be positive");
+            std::vector<std::vector<int>> groups;
+            if (strata.has_value()) {
+                if (strata->size() != static_cast<std::size_t>(samples.rows())) {
+                    throw py::value_error("strata must contain one integer label per row");
+                }
+                std::map<int, std::vector<int>> by_label;
+                for (int i = 0; i < samples.rows(); ++i) by_label[(*strata)[i]].push_back(i);
+                for (auto& [label, rows] : by_label) groups.push_back(std::move(rows));
+            }
+            py::gil_scoped_release release;
+            return empirical_crossfit_null(samples, n_permutations, seed, permutation_seed,
+                                           min_expected, empirical_pseudocount, test_min_pop, groups);
+        },
+        py::arg("data"), py::arg("n_permutations"), py::arg("min_pop") = 25, py::arg("seed") = 0,
+        py::arg("permutation_seed") = 0, py::arg("min_expected") = 5.0,
+        py::arg("empirical_pseudocount") = 0.5, py::arg("inference_min_pop") = py::none(),
+        py::arg("strata") = py::none(),
+        "Return Pearson scores after shuffling the second feature, optionally within strata."
+    );
+
+    m.def(
+        "mi_crossfit_grouped_fisher",
+        [](const IntMatrixArray& data, const DoubleMatrixArray& cdf,
+           int min_pop, std::uint64_t seed, double min_expected, std::optional<int> inference_min_pop) {
+            const Eigen::MatrixXi samples = as_matrix_xi(data, "data");
+            check_non_negative(samples, "data");
+            check_min_pop(min_pop);
+            check_min_expected(min_expected);
+            const int test_min_pop = inference_min_pop.value_or(min_pop);
+            check_min_pop(test_min_pop);
+            const Eigen::Index features = samples.cols();
+            if (samples.rows() < 2 || features < 2) {
+                throw py::value_error("data must contain at least two rows and two columns");
+            }
+            if (cdf.ndim() != 3 || cdf.shape(0) != features ||
+                cdf.shape(1) <= samples.maxCoeff() || (cdf.shape(2) != 3 && cdf.shape(2) != 4)) {
+                throw py::value_error("cdf must have shape (features, counts through data.max(), 1 + parameters) with 2 or 3 parameters");
+            }
+            const auto table = cdf.unchecked<3>();
+            for (Eigen::Index feature = 0; feature < features; ++feature) {
+                double previous = 0.0;
+                for (Eigen::Index count = 0; count < table.shape(1); ++count) {
+                    const double probability = table(feature, count, 0);
+                    if (!std::isfinite(probability) || probability < previous || probability > 1.0) {
+                        throw py::value_error("cdf probabilities must be finite, nondecreasing, and in [0, 1]");
+                    }
+                    previous = probability;
+                    for (Eigen::Index parameter = 1; parameter < table.shape(2); ++parameter) {
+                        if (!std::isfinite(table(feature, count, parameter))) {
+                            throw py::value_error("cdf derivatives must be finite");
+                        }
+                    }
+                }
+            }
+
+            Eigen::MatrixXd mi = Eigen::MatrixXd::Zero(features, features);
+            Eigen::MatrixXd statistic = Eigen::MatrixXd::Zero(features, features);
+            Eigen::MatrixXd dof = Eigen::MatrixXd::Zero(features, features);
+            const Eigen::Index parameters = cdf.shape(2) - 1;
+            const Eigen::Index dimension = 2 * parameters;
+            py::array_t<double> grouped({features * (features - 1) / 2, dimension, dimension});
+            const double* cdf_data = cdf.data();
+            double* grouped_data = grouped.mutable_data();
+            const Eigen::Index cdf_rows = cdf.shape(1);
+            {
+                py::gil_scoped_release release;
+                if (parameters == 2) {
+                    mutual_information_crossfit_grouped_fisher<2>(
+                        samples, cdf_data, cdf_rows, min_pop, seed, min_expected, test_min_pop, mi, statistic, dof, grouped_data);
+                } else {
+                    mutual_information_crossfit_grouped_fisher<3>(
+                        samples, cdf_data, cdf_rows, min_pop, seed, min_expected, test_min_pop, mi, statistic, dof, grouped_data);
+                }
+            }
+            return py::make_tuple(mi, statistic, dof, grouped);
+        },
+        py::arg("data"), py::arg("cdf"), py::arg("min_pop") = 25,
+        py::arg("seed") = 0, py::arg("min_expected") = 5.0,
+        py::arg("inference_min_pop") = py::none()
+    );
 
     m.def(
         "mi_ml",

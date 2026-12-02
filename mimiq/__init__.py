@@ -10,7 +10,12 @@ from .mimiq import (
     mi_zero_inflated_negative_binomial_dump_first_tree,
     mi_normal_crossfit,
     mi_negative_binomial_crossfit,
-    mi_zero_inflated_negative_binomial_crossfit
+    mi_crossfit_grouped_fisher,
+    mi_empirical_crossfit_trace,
+    mi_empirical_crossfit_null,
+    mi_zero_inflated_negative_binomial_crossfit,
+    set_bias_correction,
+    get_bias_correction,
 )
 
 __all__ = [
@@ -25,5 +30,10 @@ __all__ = [
     "mi_zero_inflated_negative_binomial_dump_first_tree",
     "mi_normal_crossfit",
     "mi_negative_binomial_crossfit",
-    "mi_zero_inflated_negative_binomial_crossfit"
+    "mi_crossfit_grouped_fisher",
+    "mi_empirical_crossfit_trace",
+    "mi_empirical_crossfit_null",
+    "mi_zero_inflated_negative_binomial_crossfit",
+    "set_bias_correction",
+    "get_bias_correction",
 ]
